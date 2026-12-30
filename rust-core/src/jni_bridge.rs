@@ -28,40 +28,96 @@ impl AppCore {
     }
 }
 
-struct SaveJob {
-    path: String,
-    rate: f32,
-    ad_boost: bool,
+enum SaveMsg {
+    Save {
+        path: String,
+        rate: f32,
+        ad_boost: bool,
+    },
+    Flush(Sender<()>),
 }
 
-fn save_tx() -> &'static Sender<SaveJob> {
-    static TX: OnceLock<Sender<SaveJob>> = OnceLock::new();
+fn save_tx() -> Option<&'static Sender<SaveMsg>> {
+    static TX: OnceLock<Option<Sender<SaveMsg>>> = OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<SaveJob>();
-        let _ = thread::Builder::new()
+        let (tx, rx) = mpsc::channel::<SaveMsg>();
+        let spawned = thread::Builder::new()
             .name("ytsb-cfg-writer".to_string())
             .spawn(move || {
-                while let Ok(mut job) = rx.recv() {
+                while let Ok(msg) = rx.recv() {
+                    let mut latest: Option<(String, f32, bool)> = None;
+                    let mut flushers: Vec<Sender<()>> = Vec::new();
+                    match msg {
+                        SaveMsg::Save {
+                            path,
+                            rate,
+                            ad_boost,
+                        } => latest = Some((path, rate, ad_boost)),
+                        SaveMsg::Flush(done) => flushers.push(done),
+                    }
                     // Coalesce burst updates so rapid button taps perform only one disk write.
                     while let Ok(newer) = rx.try_recv() {
-                        job = newer;
+                        match newer {
+                            SaveMsg::Save {
+                                path,
+                                rate,
+                                ad_boost,
+                            } => latest = Some((path, rate, ad_boost)),
+                            SaveMsg::Flush(done) => flushers.push(done),
+                        }
                     }
-                    write_config_atomic(&job.path, job.rate, job.ad_boost);
+                    if let Some((path, rate, ad_boost)) = latest {
+                        write_config_atomic(&path, rate, ad_boost);
+                    }
+                    for done in flushers {
+                        let _ = done.send(());
+                    }
                 }
             });
-        tx
+        if spawned.is_ok() {
+            Some(tx)
+        } else {
+            None
+        }
     })
+    .as_ref()
 }
 
 fn enqueue_save(path: String, rate: f32, ad_boost: bool) {
     if path.is_empty() {
         return;
     }
-    let _ = save_tx().send(SaveJob {
-        path,
-        rate,
-        ad_boost,
+    if let Some(tx) = save_tx() {
+        if tx
+            .send(SaveMsg::Save {
+                path: path.clone(),
+                rate,
+                ad_boost,
+            })
+            .is_ok()
+        {
+            return;
+        }
+    }
+    // Fallback to synchronous write if background writer thread could not be spawned or exited.
+    write_config_atomic(&path, rate, ad_boost);
+}
+
+fn flush_config_sync() {
+    if let Some(tx) = save_tx() {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        if tx.send(SaveMsg::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv();
+            return;
+        }
+    }
+    let snapshot = with_core(|c| {
+        let (rate, ad_boost) = c.speed.snapshot_config();
+        (c.config_path.clone(), rate, ad_boost)
     });
+    if !snapshot.0.is_empty() {
+        write_config_atomic(&snapshot.0, snapshot.1, snapshot.2);
+    }
 }
 
 fn core() -> &'static Mutex<AppCore> {
@@ -106,13 +162,21 @@ pub extern "C" fn Java_com_example_ytspeedboost_NativeCore_nativeDispatchSpeed(
     _cls: jclass,
     cmd: jint,
 ) -> jfloat {
-    let (rate, ad_boost, path) = with_core(|c| {
-        let r = c.speed.dispatch(cmd);
-        let (_sr, sa) = c.speed.snapshot_config();
-        (r, sa, c.config_path.clone())
+    let (user_rate, ad_boost, path) = with_core(|c| {
+        let _ = c.speed.dispatch(cmd);
+        let (sr, sa) = c.speed.snapshot_config();
+        (sr, sa, c.config_path.clone())
     });
-    enqueue_save(path, rate, ad_boost);
-    rate
+    enqueue_save(path, user_rate, ad_boost);
+    user_rate
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_example_ytspeedboost_NativeCore_nativeFlushConfig(
+    _env: JNIEnv,
+    _cls: jclass,
+) {
+    flush_config_sync();
 }
 
 #[no_mangle]

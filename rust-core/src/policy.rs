@@ -168,10 +168,13 @@ fn strip_google_domain(host: &str) -> Option<&str> {
         return Some("");
     }
     for &tld in GOOGLE_CCTLDS {
-        if h.len() > tld.len() + 8 {
-            if let Some(before_tld) = strip_suffix_ignore_case(h, tld) {
-                if let Some(sub) = strip_suffix_ignore_case(before_tld, ".google.") {
-                    return Some(sub);
+        if let Some(before_tld) = strip_suffix_ignore_case(h, tld) {
+            if let Some(sub) = strip_suffix_ignore_case(before_tld, ".google.") {
+                return Some(sub);
+            }
+            if let Some(before_google) = strip_suffix_ignore_case(before_tld, "google.") {
+                if before_google.is_empty() {
+                    return Some("");
                 }
             }
         }
@@ -181,8 +184,10 @@ fn strip_google_domain(host: &str) -> Option<&str> {
 
 #[inline]
 fn strip_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-        Some(&s[..s.len() - suffix.len()])
+    let sb = s.as_bytes();
+    let suf = suffix.as_bytes();
+    if sb.len() >= suf.len() && sb[sb.len() - suf.len()..].eq_ignore_ascii_case(suf) {
+        Some(&s[..sb.len() - suf.len()])
     } else {
         None
     }
@@ -236,6 +241,11 @@ pub fn is_youtube_video_url(url: &str) -> bool {
         return false;
     }
     let path_only = path_without_query_or_fragment(path);
+    let h = host.trim_end_matches('.');
+    if h.eq_ignore_ascii_case("youtu.be") {
+        let id = path_only.trim_start_matches('/');
+        return !id.is_empty() && !id.contains('/');
+    }
     path_only == "/watch"
         || path_only.starts_with("/watch/")
         || path_only == "/shorts"
@@ -282,9 +292,21 @@ pub fn classify_navigation(url: &str) -> i32 {
     NAV_BLOCK
 }
 
+fn is_path_block_scoped_host(host: &str) -> bool {
+    is_youtube_host(host)
+        || strip_google_domain(host).is_some()
+        || is_host_or_sub(host, "doubleclick.net")
+        || is_host_or_sub(host, "googlesyndication.com")
+}
+
 pub fn should_block_subresource(url: &str) -> bool {
-    let Some((scheme, host, path)) = split_scheme_host_path(url) else {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
         return false;
+    }
+    let Some((scheme, host, path)) = split_scheme_host_path(trimmed) else {
+        // Fail closed for malformed URLs (symmetric with classify_navigation).
+        return true;
     };
     if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
         return false;
@@ -295,9 +317,10 @@ pub fn should_block_subresource(url: &str) -> bool {
         }
     }
     let path_only = path_without_query_or_fragment(path);
+    let path_scoped = is_path_block_scoped_host(host);
     for &pat in BLOCKED_SUBRESOURCE_PATTERNS {
         if pat.starts_with('/') {
-            if contains_ascii_ignore_case(path_only, pat) {
+            if path_scoped && contains_ascii_ignore_case(path_only, pat) {
                 return true;
             }
         } else if is_host_or_sub(host, pat) {

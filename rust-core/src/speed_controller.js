@@ -37,7 +37,18 @@
   }
 
   function isElVisible(el) {
-    return Boolean(el && !el.hidden && !el.hasAttribute('hidden') && el.offsetParent !== null);
+    if (!el || el.hidden || el.hasAttribute('hidden')) return false;
+    if (typeof window.getComputedStyle === 'function') {
+      const cs = window.getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') {
+        return false;
+      }
+    }
+    if (typeof el.getBoundingClientRect === 'function') {
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    }
+    return el.offsetParent !== null;
   }
 
   function installPerfAndFullscreenStyle() {
@@ -543,7 +554,7 @@
         this.lastSig = sig;
         const native = window.YTBoostNative;
         if (native && typeof native.onState === 'function') {
-          try { native.onState(desired, isAd, hasVideo, videoCount, adReason, lastError); } catch (_e) {}
+          try { native.onState(isAd, hasVideo, videoCount, adReason, lastError); } catch (_e) {}
         }
       }
     },
@@ -552,8 +563,8 @@
       if (window.YTBoostFullscreenSettings && typeof window.YTBoostFullscreenSettings.checkSpaExit === 'function') {
         window.YTBoostFullscreenSettings.checkSpaExit();
       }
-      this.observedPlayer = null;
-      this.boundVideo = null;
+      this.bindPlayerObserver(null);
+      this.bindVideo(null);
       this.rejectedWrites = 0;
       this.applyNow();
     },

@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">YT Speed Boost</string>
-    <string name="auth_popup_done">完了して戻る</string>
     <string name="no_app_for_link">このリンクを開けるアプリがありません</string>
     <string name="unsafe_link_blocked">安全でないリンクを開きませんでした</string>
     <string name="speed_open_desc">倍速コントロールを開く</string>

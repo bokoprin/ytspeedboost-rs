@@ -20,23 +20,53 @@ pub struct JNIEnv_ {
 
 pub type JNIEnv = *mut JNIEnv_;
 
-// Subset of JNINativeInterface_ matching exact JNI 1.6+ vtable slot offsets (slots 0..=170).
+// Subset of JNINativeInterface_ matching exact JNI 1.6+ vtable slot offsets (verified against NDK jni.h, slots 0..=228).
 #[repr(C)]
 pub struct JNINativeInterface_ {
     pub reserved0: *const c_void, // 0
     pub reserved1: *const c_void, // 1
     pub reserved2: *const c_void, // 2
     pub reserved3: *const c_void, // 3
-    pub _pad_4_166: [*const c_void; 163],
+    pub _pad_4_16: [*const c_void; 13],
+    pub ExceptionClear: unsafe extern "C" fn(env: JNIEnv), // 17
+    pub _pad_18_166: [*const c_void; 149],
     pub NewStringUTF: unsafe extern "C" fn(env: JNIEnv, bytes: *const c_char) -> jstring, // 167
     pub GetStringUTFLength: unsafe extern "C" fn(env: JNIEnv, string: jstring) -> jsize, // 168
     pub GetStringUTFChars:
         unsafe extern "C" fn(env: JNIEnv, string: jstring, isCopy: *mut jboolean) -> *const c_char, // 169
     pub ReleaseStringUTFChars:
         unsafe extern "C" fn(env: JNIEnv, string: jstring, utf: *const c_char), // 170
+    pub _pad_171_227: [*const c_void; 57],
+    pub ExceptionCheck: unsafe extern "C" fn(env: JNIEnv) -> jboolean, // 228
 }
 
-/// Decodes Modified UTF-8 (CESU-8 + overlong NUL 0xC0 0x80) into standard UTF-8.
+#[inline]
+unsafe fn clear_pending_exception(env: JNIEnv, funcs: *const JNINativeInterface_) -> bool {
+    if ((*funcs).ExceptionCheck)(env) != JNI_FALSE {
+        ((*funcs).ExceptionClear)(env);
+        true
+    } else {
+        false
+    }
+}
+
+struct UtfCharsGuard {
+    env: JNIEnv,
+    funcs: *const JNINativeInterface_,
+    string: jstring,
+    ptr: *const c_char,
+}
+
+impl Drop for UtfCharsGuard {
+    fn drop(&mut self) {
+        unsafe {
+            ((*self.funcs).ReleaseStringUTFChars)(self.env, self.string, self.ptr);
+        }
+    }
+}
+
+/// Decodes Modified UTF-8 (CESU-8 + overlong NUL 0xC0 0x80) into standard UTF-8,
+/// validating continuation bytes (0x80..=0xBF).
 pub fn decode_mutf8(bytes: &[u8]) -> String {
     let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -45,12 +75,16 @@ pub fn decode_mutf8(bytes: &[u8]) -> String {
         if b0 < 0x80 {
             units.push(b0 as u16);
             i += 1;
-        } else if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.len() {
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.len() && (bytes[i + 1] & 0xC0) == 0x80 {
             let b1 = bytes[i + 1];
             let unit = (((b0 & 0x1F) as u16) << 6) | ((b1 & 0x3F) as u16);
             units.push(unit);
             i += 2;
-        } else if (b0 & 0xF0) == 0xE0 && i + 2 < bytes.len() {
+        } else if (b0 & 0xF0) == 0xE0
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] & 0xC0) == 0x80
+            && (bytes[i + 2] & 0xC0) == 0x80
+        {
             let b1 = bytes[i + 1];
             let b2 = bytes[i + 2];
             let unit = (((b0 & 0x0F) as u16) << 12)
@@ -96,27 +130,31 @@ pub unsafe fn with_jstring_str<R>(env: JNIEnv, s: jstring, f: impl FnOnce(&str) 
         return f("");
     }
     let len = ((*funcs).GetStringUTFLength)(env, s);
-    if len <= 0 {
+    if clear_pending_exception(env, funcs) || len <= 0 {
         return f("");
     }
     let ptr = ((*funcs).GetStringUTFChars)(env, s, std::ptr::null_mut());
-    if ptr.is_null() {
+    if ptr.is_null() || clear_pending_exception(env, funcs) {
+        if !ptr.is_null() {
+            ((*funcs).ReleaseStringUTFChars)(env, s, ptr);
+        }
         return f("");
     }
+    let _guard = UtfCharsGuard {
+        env,
+        funcs,
+        string: s,
+        ptr,
+    };
     let slice = std::slice::from_raw_parts(ptr as *const u8, len as usize);
-    let result = if !slice.contains(&0xC0) {
-        if let Ok(valid) = std::str::from_utf8(slice) {
-            f(valid)
-        } else {
-            let decoded = decode_mutf8(slice);
-            f(&decoded)
-        }
+    // Valid standard UTF-8 never contains 0xC0 (MUTF-8 overlong NUL lead byte),
+    // so `from_utf8` safely distinguishes the zero-alloc fast path.
+    if let Ok(valid) = std::str::from_utf8(slice) {
+        f(valid)
     } else {
         let decoded = decode_mutf8(slice);
         f(&decoded)
-    };
-    ((*funcs).ReleaseStringUTFChars)(env, s, ptr);
-    result
+    }
 }
 
 pub unsafe fn jstring_to_string(env: JNIEnv, s: jstring) -> String {
@@ -131,12 +169,17 @@ pub unsafe fn str_to_jstring(env: JNIEnv, s: &str) -> jstring {
     if funcs.is_null() {
         return std::ptr::null_mut();
     }
-    if s.is_ascii() && !s.as_bytes().contains(&0) {
+    let jstr = if s.is_ascii() && !s.as_bytes().contains(&0) {
         let mut bytes = Vec::with_capacity(s.len() + 1);
         bytes.extend_from_slice(s.as_bytes());
         bytes.push(0);
-        return ((*funcs).NewStringUTF)(env, bytes.as_ptr() as *const c_char);
+        ((*funcs).NewStringUTF)(env, bytes.as_ptr() as *const c_char)
+    } else {
+        let bytes = encode_mutf8(s);
+        ((*funcs).NewStringUTF)(env, bytes.as_ptr() as *const c_char)
+    };
+    if clear_pending_exception(env, funcs) {
+        return std::ptr::null_mut();
     }
-    let bytes = encode_mutf8(s);
-    ((*funcs).NewStringUTF)(env, bytes.as_ptr() as *const c_char)
+    jstr
 }

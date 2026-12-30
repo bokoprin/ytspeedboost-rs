@@ -23,6 +23,7 @@ public final class NativeCore {
     public static native void nativeInit(String configPath);
     public static native float nativeDispatchSpeed(int cmd);
     public static native float nativeSetRate(float rate);
+    public static native void nativeFlushConfig();
     public static native float nativeGetUserRate();
     public static native float nativeGetEffectiveRate();
     public static native boolean nativeIsAdBoostEnabled();

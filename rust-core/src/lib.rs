@@ -88,16 +88,23 @@ mod tests {
         assert_eq!(classify_navigation("about:blank"), NAV_ALLOW_WEBVIEW);
         assert_eq!(classify_navigation("about:blankfoo"), NAV_BLOCK);
 
-        // Google auth including ccTLDs (Japan .co.jp, UK .co.uk, etc.)
+        // Google auth including ccTLDs (Japan .co.jp, UK .co.uk, etc.) and bare google.<cctld>
         assert_eq!(classify_navigation("https://accounts.google.com/ServiceLogin"), NAV_AUTH_WEBVIEW);
         assert_eq!(classify_navigation("https://accounts.google.co.jp/ServiceLogin"), NAV_AUTH_WEBVIEW);
         assert_eq!(classify_navigation("https://www.google.co.jp/accounts/SetSID"), NAV_AUTH_WEBVIEW);
+        assert_eq!(classify_navigation("https://google.co.jp/accounts/SetSID"), NAV_AUTH_WEBVIEW);
+        assert_eq!(classify_navigation("https://google.co.uk/ServiceLogin"), NAV_AUTH_WEBVIEW);
         assert_eq!(classify_navigation("https://gds.google.com/web/recoveryoptions"), NAV_AUTH_WEBVIEW);
         assert_eq!(classify_navigation("https://m.youtube.com/signin"), NAV_AUTH_WEBVIEW);
         assert_eq!(classify_navigation("https://consent.youtube.com/m"), NAV_AUTH_WEBVIEW);
         assert_eq!(classify_navigation("https://www.google.com/accounts/SetOSID"), NAV_AUTH_WEBVIEW);
         // Search query containing /login must NOT be misclassified as auth
         assert_eq!(classify_navigation("https://www.google.com/search?q=/login"), NAV_OPEN_EXTERNAL);
+
+        // Multibyte IDN hostnames must never panic on UTF-8 boundaries
+        assert_eq!(classify_navigation("https://日本語.example.com/"), NAV_OPEN_EXTERNAL);
+        assert_eq!(classify_navigation("https://あいうえお.co.jp/"), NAV_OPEN_EXTERNAL);
+        assert_eq!(classify_navigation("https://テストあ/page"), NAV_OPEN_EXTERNAL);
 
         // Authority confusion attacks MUST be blocked
         assert_eq!(classify_navigation("https://evil.com\\@m.youtube.com/"), NAV_BLOCK);
@@ -128,6 +135,16 @@ mod tests {
         assert!(should_block_subresource("https://www.youtube.com/ptracking?ei=123"));
         assert!(should_block_subresource("https://tpc.googlesyndication.com/pcs/activeview"));
 
+        // Path patterns must NOT false-positive on unrelated hosts
+        assert!(!should_block_subresource("https://example.com/ptracking/info"));
+        assert!(!should_block_subresource("https://example.com/pcs/activeview"));
+        // Malformed URLs fail closed (symmetric with classify_navigation)
+        assert!(should_block_subresource("https://evil.com\\@m.youtube.com/a"));
+        assert!(should_block_subresource("https://m.youtube.com/\r\nfoo"));
+        // Non-http schemes like data:/blob: are not blocked
+        assert!(!should_block_subresource("data:image/png;base64,AAAA"));
+        assert!(!should_block_subresource("blob:https://m.youtube.com/123"));
+
         // Must NOT match query parameters or attestation endpoint
         assert!(!should_block_subresource("https://m.youtube.com/results?search_query=/api/stats/qoe"));
         assert!(!should_block_subresource("https://m.youtube.com/api/stats/atr?ns=yt"));
@@ -147,6 +164,10 @@ mod tests {
         assert!(is_youtube_video_url("https://m.youtube.com/shorts"));
         assert!(is_youtube_video_url("https://m.youtube.com/live/123"));
         assert!(is_youtube_video_url("https://www.youtube.com/embed/abc"));
+        assert!(is_youtube_video_url("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(is_youtube_video_url("https://youtu.be/dQw4w9WgXcQ?t=10"));
+        assert!(!is_youtube_video_url("https://youtu.be/"));
+        assert!(!is_youtube_video_url("https://youtu.be/a/b"));
         assert!(!is_youtube_video_url("https://m.youtube.com/watch_videos?video_ids=1,2"));
         assert!(!is_youtube_video_url("https://evil.com/watch?v=abc"));
         assert!(!is_youtube_video_url("https://m.youtube.com/"));
@@ -161,6 +182,9 @@ mod tests {
             let decoded = decode_mutf8(&encoded[..encoded.len() - 1]);
             assert_eq!(decoded, s);
         }
+        // Invalid continuation bytes must decode to replacement char instead of corrupting
+        assert_eq!(decode_mutf8(&[0xC2, 0x41]), "\u{FFFD}A");
+        assert_eq!(decode_mutf8(&[0xE3, 0x81, 0x41]), "\u{FFFD}\u{FFFD}A");
     }
 
     #[test]
@@ -191,6 +215,11 @@ mod tests {
         assert!(o.on_spa_navigation("https://m.youtube.com/"));
         assert!(!o.is_fullscreen());
         assert_eq!(o.on_resume(), ORIENTATION_UNSPECIFIED);
+
+        // Abnormal SPA navigation leaving video page also exits CustomView fullscreen
+        o.enter_custom_fullscreen();
+        assert!(o.on_spa_navigation("https://m.youtube.com/"));
+        assert!(!o.is_fullscreen());
 
         // Full document load between two /watch URLs MUST reset faux fullscreen so Rust & JS stay in sync
         o.enter_faux_fullscreen();

@@ -210,6 +210,7 @@ public final class MainActivity extends Activity implements SpeedOverlay.Listene
         if (screenInteractive && NativeCore.nativeOnStop(isChangingConfigurations())) {
             cleanupFullscreenViewsAndOrientation(true);
         }
+        NativeCore.nativeFlushConfig();
         CookieManager.getInstance().flush();
         if (webView != null) {
             webView.onPause();
@@ -236,6 +237,7 @@ public final class MainActivity extends Activity implements SpeedOverlay.Listene
             overlay.hidePanel();
         }
         unregisterModernBackCallback();
+        NativeCore.nativeFlushConfig();
         NativeCore.nativeExitFullscreen();
         cleanupFullscreenViewsAndOrientation(false);
         destroyWebViewSafely();
@@ -618,7 +620,6 @@ public final class MainActivity extends Activity implements SpeedOverlay.Listene
     private final class JsBridge {
         @JavascriptInterface
         public void onState(
-                float effectiveRate,
                 boolean isAd,
                 boolean hasVideo,
                 int videoCount,
@@ -644,7 +645,7 @@ public final class MainActivity extends Activity implements SpeedOverlay.Listene
         @JavascriptInterface
         public void exitFauxFullscreen() {
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (!isTrustedTopLevelPage()) return;
                 exitAllFullscreen(false);
             });
         }
@@ -736,11 +737,12 @@ public final class MainActivity extends Activity implements SpeedOverlay.Listene
 
         @Override
         public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-            if (isFinishing() || isDestroyed()) {
+            if (view != webView || isFinishing() || isDestroyed()) {
                 return true;
             }
             String recoverUrl = (lastUrl != null && NativeCore.nativeClassifyUrl(lastUrl) == NativeCore.NAV_ALLOW_WEBVIEW)
                     ? lastUrl : HOME_URL;
+            onAuthPage = false;
             NativeCore.nativeExitFullscreen();
             resetControllerState();
             cleanupFullscreenViewsAndOrientation(false);
