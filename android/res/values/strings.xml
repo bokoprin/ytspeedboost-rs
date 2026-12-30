@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YT Speed Boost</string>
+    <string name="auth_popup_done">完了して戻る</string>
+    <string name="no_app_for_link">このリンクを開けるアプリがありません</string>
+    <string name="unsafe_link_blocked">安全でないリンクを開きませんでした</string>
+    <string name="speed_open_desc">倍速コントロールを開く</string>
+    <string name="speed_cm_toggle_desc">CM自動16倍速を切り替える</string>
+    <string name="speed_set_desc">再生速度を %1$s に設定</string>
+    <string name="speed_adjust_desc">再生速度を変更: %1$s</string>
+</resources>
